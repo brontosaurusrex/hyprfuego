@@ -1,8 +1,8 @@
 # Vendored HyprWindowShade
 
 - Upstream: <https://github.com/ManofJELLO/HyprWindowShade>
-- Revision: `a4c6b8af424a189072427c4c90ef2938e1b481d3`
-- Tested compositor: Hyprland 0.56.2, `efb50993780079460b0cbed1363e2166a2de1d9f`
+- Revision: `17ff70ec67247b9d76dbcc721af42e20a363d5d4` (0.57.2 port merged onto the local integration)
+- Tested compositor: Hyprland 0.57.2, `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`
 - License: MIT; see [HyprWindowShade/LICENSE](HyprWindowShade/LICENSE).
 
 The source is included for reproducible offline builds. The shader, manager and

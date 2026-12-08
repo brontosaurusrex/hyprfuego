@@ -10,18 +10,9 @@ static std::unordered_map<Desktop::View::CWindow*, SP<Render::IFramebuffer>> ear
 using TCommitState = void (*)(CWLSurfaceResource*, SSurfaceState&);
 
 bool isMainAppWindow(PHLWINDOW window) {
-    if (!window || window->parent() || window->isModal()) return false;
-    if (auto xdg = window->m_xdgSurface.lock()) {
-        if (xdg->m_popup) return false;
-        // GTK may create an xdg_dialog object for an ordinary main window.
-        // The protocol says it has no effect without a parent. Parenthood and
-        // isModal() above describe the actual role; object existence does not.
-        if (auto top = xdg->m_toplevel.lock(); top && top->m_parent) return false;
-    }
-    if (auto x11 = window->m_xwaylandSurface.lock()) {
-        if (x11->m_parent || x11->m_transient || x11->m_modal || x11->m_overrideRedirect) return false;
-    }
-    return true;
+    if (!window || window->backend().parent()) return false;
+    const auto traits = window->backend().traits();
+    return !traits.overrideRedirect && !traits.transient && !traits.modal;
 }
 
 static void hkCommitState(CWLSurfaceResource* surface, SSurfaceState& state) {
@@ -31,7 +22,7 @@ static void hkCommitState(CWLSurfaceResource* surface, SSurfaceState& state) {
     // texture/size to determine whether there are still pixels to preserve.
     if (surface && state.updated.bits.buffer && !state.buffer &&
         surface->m_current.texture && surface->m_current.size.x > 0 &&
-        surface->m_current.size.y > 0 && !g_pHyprRenderer->m_bRenderingSnapshot) {
+        surface->m_current.size.y > 0 && !g_pHyprRenderer->context().m_renderingSnapshot) {
         if (auto wlSurface = Desktop::View::CWLSurface::fromResource(surface->m_self.lock()))
             window = Desktop::View::CWindow::fromView(wlSurface->view());
     }
@@ -41,7 +32,7 @@ static void hkCommitState(CWLSurfaceResource* surface, SSurfaceState& state) {
     Hyprutils::Utils::CScopeGuard cleanup([&window] {
         if (window) earlySnapshots.erase(window.get());
     });
-    if (window && window->m_isMapped && isMainAppWindow(window) && window->wlSurface()->resource().get() == surface) {
+    if (window && window->mapped() && isMainAppWindow(window) && window->wlSurface()->resource().get() == surface) {
         const auto it = g_mWindowRuleShaders.find(window.get());
         if (it != g_mWindowRuleShaders.end() && !it->second.closeAnim.empty() &&
             !window->m_ruleApplicator->noAnim().valueOrDefault()) {

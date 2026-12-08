@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 SHADER = ROOT / "shaders/burn-close.glsl"
 VENDOR = ROOT / "vendor/HyprWindowShade"
-COMMIT = "efb50993780079460b0cbed1363e2166a2de1d9f"
+COMMIT = "11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947"
 MAIN = Path.home() / ".config/hypr/hyprland.lua"
 MODULE = Path.home() / ".config/hypr/hyprfuego.lua"
 START, END = "-- BEGIN hyprfuego", "-- END hyprfuego"
@@ -144,7 +144,7 @@ def version():
     except (ValueError, KeyError, RuntimeError) as exc:
         raise RuntimeError("Run this command in a terminal inside Hyprland.\n" + str(exc))
     if current != COMMIT:
-        raise RuntimeError("Hyprfuego currently supports your tested Hyprland 0.56.2 commit only. "
+        raise RuntimeError("Hyprfuego currently supports your tested Hyprland 0.57.2 commit only. "
                            "The compositor has changed; rebuild/update the plugin integration first.")
 
 
@@ -177,7 +177,7 @@ def build():
     header = Path(prefix) / "hyprland/src/version.h"
     match = re.search(r'GIT_COMMIT_HASH\s+"([a-f0-9]+)"', header.read_text())
     if not match or match[1] != COMMIT:
-        raise RuntimeError("Installed Hyprland headers differ from the tested 0.56.2 commit.")
+        raise RuntimeError("Installed Hyprland headers differ from the tested 0.57.2 commit.")
     BUILD.mkdir(exist_ok=True)
     files = sorted(p for p in VENDOR.iterdir() if p.suffix in {".cpp", ".hpp"} or p.name == "Makefile")
     fingerprint = hashlib.sha256("".join(digest(p) for p in files).encode()).hexdigest()[:16]

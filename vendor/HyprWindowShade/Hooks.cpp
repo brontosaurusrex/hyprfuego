@@ -4,8 +4,7 @@
 #include <hyprland/src/layout/supplementary/DragController.hpp>
 #include <algorithm>
 #include <cmath>
-#include <hyprland/src/desktop/Workspace.hpp>
-#include <hyprland/src/desktop/Workspace.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
 #include <string_view>
 
@@ -18,6 +17,7 @@
 PHLWINDOWREF        g_pCurrentRenderWindow;
 PHLLSREF            g_pCurrentRenderLayer;
 CompiledShader*     g_pCurrentCompiledShader = nullptr;
+Render::CRenderContext* g_pCurrentRenderCtx  = nullptr;
 float               g_pCurrentAnimProgress   = -1.0f;
 float               g_pCurrentAnimSeed       = -1.0f;
 const MotionRecord* g_pCurrentMotion         = nullptr;
@@ -85,7 +85,7 @@ static const std::string* resolveShaderPath(const PHLWINDOW& pWindow, const PHLL
         if (auto it = g_mWindowRuleShaders.find(rawWin); it != g_mWindowRuleShaders.end()) {
             const auto& state      = it->second;
             const bool  isActive   = Desktop::focusState()->isWindowActive(pWindow);
-            const bool  isFloating = rawWin->m_isFloating;
+            const bool  isFloating = rawWin->isFloating();
             if      (isFloating  && !state.floating.empty())  return &state.floating;
             else if (!isFloating && !state.tiled.empty())     return &state.tiled;
             else if (isActive    && !state.active.empty())    return &state.active;
@@ -93,8 +93,8 @@ static const std::string* resolveShaderPath(const PHLWINDOW& pWindow, const PHLL
             else if (!state.fallback.empty())                 return &state.fallback;
         }
 
-        const auto& initClass    = rawWin->m_initialClass;
-        const auto& currentClass = rawWin->m_class;
+        const auto& initClass    = rawWin->metadata().initialAppID();
+        const auto& currentClass = rawWin->metadata().appID();
         auto classIt = g_mWindowClassShaderMap.find(initClass);
         if (classIt == g_mWindowClassShaderMap.end()) classIt = g_mWindowClassShaderMap.find(currentClass);
         if (classIt != g_mWindowClassShaderMap.end()) return &classIt->second;
@@ -298,8 +298,17 @@ static const std::string* resolveCloseAnim(const SP<Render::ITexture>& tex, PHLM
 
     for (const auto& f : state->fadeouts()) {
         if (!f) continue;
-        const auto fb = f->framebuffer();
-        if (!fb || fb->getTexture().get() != tex.get()) continue;
+        // A window fadeout also carries a second snapshot while a workspace is
+        // being screen-shared (V0.57): the workspace capture draws that one, not
+        // the monitor's, and the close shader has to play in the stream too.
+        // Same monitor-sized geometry, so everything below holds for either.
+        // A layer fadeout has no workspace snapshot — framebuffer(WORKSPACE_WINDOWS)
+        // returns null for it — so only `isFb` can match a layer.
+        const auto fb   = f->framebuffer();
+        const auto wsFb = f->framebuffer(Render::eSceneMode::WORKSPACE_WINDOWS);
+        const bool isFb   = fb && fb->getTexture().get() == tex.get();
+        const bool isWsFb = wsFb && wsFb->getTexture().get() == tex.get();
+        if (!isFb && !isWsFb) continue;
 
         auto it = g_mFadeoutAnims.find(f.get());
         if (it == g_mFadeoutAnims.end()) return nullptr;
@@ -322,33 +331,19 @@ static const std::string* resolveCloseAnim(const SP<Render::ITexture>& tex, PHLM
         //
         // The texture's own size is the honest answer, and it is constant for the
         // life of the fade. v_texcoord spans the TEXTURE, not the box it is drawn
-        // into: Hyprland reconciles the two by composing MONITOR_INVERTED into
-        // glMatrix, which transforms positions only, while the UVs come from the
-        // untransformed unit quad. m_transformedSize was the tempting answer and
-        // is wrong on exactly the monitors this matters on — at 90 degrees the
-        // snapshot texture is the panel, 2560x1080, while m_transformedSize is
-        // 1080x2560, so it had the axes the wrong way round.
+        // into.
         g_pCurrentElemSize = tex->m_size;
 
         // The captured rect is monitor-local device px in TRANSFORMED space, and
-        // the texture is in panel space, so the monitor transform has to be
-        // applied before normalising — the two differ by a transpose at 90/270.
-        // Verified on hardware before this was written: a window at (69,1049)
-        // 942x511 on a 90-degree monitor previously produced a window_rect whose
-        // block rendered at (438,322) 184x1922, x and y swapped.
-        //
-        // Hyprutils' own box transform does the mapping, the same call
-        // CMonitor::onConnect uses to go from transformed space to panel space.
-        // invertTransform matches the direction Hyprland composes into glMatrix.
-        // At transform 0 this is the identity, so the ordinary case is untouched.
-        if (anim.srcSize.x > 0 && anim.srcSize.y > 0 && outMonitor) {
-            const Vector2D xfmd = outMonitor->m_transformedSize;
+        // so is the snapshot: V0.57 allocates it at m_transformedSize and renders
+        // the scene unrotated (RPT_MONITOR has an identity target projection; the
+        // rotation is applied only at RPT_OUTPUT). Normalising directly is
+        // therefore right at every transform. V0.56 snapshotted the panel, and
+        // the transpose this used to apply for that would now swap x and y.
+        if (anim.srcSize.x > 0 && anim.srcSize.y > 0) {
             const Vector2D texSz = tex->m_size;
-            if (xfmd.x > 0 && xfmd.y > 0 && texSz.x > 0 && texSz.y > 0) {
-                CBox r{anim.srcPos.x, anim.srcPos.y, anim.srcSize.x, anim.srcSize.y};
-                r.transform(Math::wlTransformToHyprutils(Math::invertTransform(outMonitor->m_transform)), xfmd.x, xfmd.y);
-                g_pCurrentWindowRect = CBox{r.x / texSz.x, r.y / texSz.y, r.w / texSz.x, r.h / texSz.y};
-            }
+            if (texSz.x > 0 && texSz.y > 0)
+                g_pCurrentWindowRect = CBox{anim.srcPos.x / texSz.x, anim.srcPos.y / texSz.y, anim.srcSize.x / texSz.x, anim.srcSize.y / texSz.y};
         }
         return &anim.path;
     }
@@ -923,8 +918,8 @@ static int collectBaseLayers(const PHLWINDOW& pWindow, const PHLLS& pLS, const s
         // opt-out is `+shader_replace:1`, handled by the caller.
         const std::string* classShader = nullptr;
         {
-            const auto& initClass    = rawWin->m_initialClass;
-            const auto& currentClass = rawWin->m_class;
+            const auto& initClass    = rawWin->metadata().initialAppID();
+            const auto& currentClass = rawWin->metadata().appID();
             auto        classIt      = g_mWindowClassShaderMap.find(initClass);
             if (classIt == g_mWindowClassShaderMap.end()) classIt = g_mWindowClassShaderMap.find(currentClass);
             if (classIt != g_mWindowClassShaderMap.end()) classShader = &classIt->second;
@@ -939,7 +934,7 @@ static int collectBaseLayers(const PHLWINDOW& pWindow, const PHLLS& pLS, const s
         if (auto it = g_mWindowRuleShaders.find(rawWin); it != g_mWindowRuleShaders.end()) {
             const auto& state      = it->second;
             const bool  isActive   = Desktop::focusState()->isWindowActive(pWindow);
-            const bool  isFloating = rawWin->m_isFloating;
+            const bool  isFloating = rawWin->isFloating();
 
             // Fullscreen drops EVERYTHING by default — rule layers, class
             // shaders and imperative toggles alike. A fullscreen window is
@@ -1000,8 +995,8 @@ static int collectBaseLayers(const PHLWINDOW& pWindow, const PHLLS& pLS, const s
 //
 // Returns nullptr when the chain can't run, in which case the caller falls back
 // to drawing the top stage alone — degraded, but never broken.
-static SP<Render::ITexture> runIntermediateStages(CompiledShader* const* stages, int count, const SP<Render::ITexture>& src,
-                                                  int animIndex = -1) {
+static SP<Render::ITexture> runIntermediateStages(Render::CRenderContext& ctx, CompiledShader* const* stages, int count,
+                                                  const SP<Render::ITexture>& src, int animIndex = -1) {
     if (count <= 0 || !src || !Render::GL::g_pHyprOpenGL || !g_pHyprRenderer) return nullptr;
 
     // A rotated or flipped source buffer would need the targets' dimensions
@@ -1067,50 +1062,60 @@ static SP<Render::ITexture> runIntermediateStages(CompiledShader* const* stages,
         fb.setImageDescription(src->m_imageDescription);
     }
 
-    auto& R = g_pHyprRenderer->m_renderData;
+    auto& R = ctx.m_data;
 
-    // Coordinate space of the projection currently in force. A rotated monitor
-    // needs the box transformed to match, and this does not do it — the blit
-    // below assumes the projection does not rotate, which holds only at
-    // transform 0.
+    // Coordinate space of the projection currently in force. The blit below
+    // assumes that projection does not rotate.
     //
-    // This is not a gap in Hyprland: it separates m_pixelSize (the physical
-    // panel, e.g. 2560x1080) from m_transformedSize (the logical space windows
-    // live in, 1080x2560 at 90 degrees) and carries the rotation in the monitor
-    // projection, which is exactly right and hands us everything needed. The
-    // work simply is not done here. Verified by rotating a real monitor: the
-    // fallback path renders correctly, so a rotated setup loses Hyprland's
-    // blur/CM/discard/motion-blur on shaded surfaces but nothing else.
+    // V0.57 composes the scene in the monitor's TRANSFORMED space and rotates
+    // only once, at RPT_OUTPUT: RPT_MONITOR and RPT_EXPORT both have an identity
+    // target projection over an unrotated output projection, so a rotated
+    // monitor needs nothing extra there. V0.56 carried the rotation in the
+    // monitor projection itself, which is why this used to decline every
+    // rotated monitor. RPT_FB still rotates (getFBProjection), so it is the one
+    // case left to decline.
     // Monitors carry a wl_output_transform, textures a Hyprutils eTransform.
     // The two NORMAL constants are both 0, so mixing them up still behaves —
     // it just isn't the same enum, and -Wenum-compare is right to say so.
     const auto mon = R.pMonitor.lock();
-    if (!mon || mon->m_transform != WL_OUTPUT_TRANSFORM_NORMAL) return nullptr;
-    const Vector2D projSpace = mon->m_pixelSize;
+    if (!mon) return nullptr;
+    if (R.projectionType == Render::RPT_FB && mon->m_transform != WL_OUTPUT_TRANSFORM_NORMAL) return nullptr;
+
+    // The target the projection maps onto is not always the monitor. V0.57
+    // renders a window with a transformer attached — wobble, motion blur — into
+    // a window-sized work buffer under RPT_EXPORT, and every surface of that
+    // window reaches this hook from inside it. Sizing the blit from the monitor
+    // there scaled each stage up by monitor/window, so the shaded window came
+    // out zoomed into its top-left corner for as long as it wobbled. Mirror
+    // IHyprRenderer::projectBoxToTarget instead: the monitor for RPT_MONITOR,
+    // the bound buffer otherwise. RPT_OUTPUT projects through the output's scale
+    // matrix rather than a plain size, so it is declined like a rotation.
+    Vector2D projSpace;
+    switch (R.projectionType) {
+        case Render::RPT_MONITOR: projSpace = mon->m_transformedSize; break;
+        case Render::RPT_EXPORT:
+        case Render::RPT_FB:      projSpace = R.fbSize; break;
+        default:                  return nullptr;
+    }
     if (projSpace.x < 1 || projSpace.y < 1) return nullptr;
 
     // Everything here describes where and how the *window* is being drawn on the
     // monitor. An intermediate stage is a 1:1 blit into an offscreen target, so
     // all of it has to be neutralised and put back afterwards.
-    const auto      savedFB       = R.currentFB;
+    // R.currentFB is deliberately left alone: the stage targets are bound
+    // through fb.bind(), which never touches it (only IHyprRenderer::bindFB
+    // does), so it keeps naming the on-screen target throughout.
     const CRegion   savedDamage   = R.damage;
     const auto      savedModif    = R.renderModif;
     const CBox      savedClipBox  = R.clipBox;
     const Vector2D  savedUVTL     = R.primarySurfaceUVTopLeft;
     const Vector2D  savedUVBR     = R.primarySurfaceUVBottomRight;
-    GLint           savedViewport[4] = {0, 0, 0, 0};
-    glGetIntegerv(GL_VIEWPORT, savedViewport);
     // Read the real GL state rather than trusting a cache, but put it back
     // through Hyprland's setters — it caches enable/disable per capability and
     // skips redundant calls, so a raw glEnable behind its back leaves it
     // convinced the state is something it isn't for the rest of the frame.
     const bool      savedScissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
     const bool      savedBlend   = glIsEnabled(GL_BLEND) == GL_TRUE;
-    // The framebuffer is restored by raw id: m_renderData.currentFB is the
-    // tracker, not necessarily what is actually bound, and getting this wrong
-    // means drawing the rest of the frame into our scratch target.
-    GLint           savedFBO = 0;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
 
     R.renderModif = {};
     R.clipBox     = {};
@@ -1125,13 +1130,12 @@ static SP<Render::ITexture> runIntermediateStages(CompiledShader* const* stages,
     R.primarySurfaceUVTopLeft     = Vector2D(-1, -1);
     R.primarySurfaceUVBottomRight = Vector2D(-1, -1);
 
-    // The projection in force belongs to the monitor and was built back in
-    // begin(); it cannot be swapped out this late (projectionType is only read
-    // there, and overwriting targetProjection renders nothing at all). So
-    // rather than fighting it, the blit is expressed in its coordinate space: a
-    // box covering the whole monitor maps to the whole target, and since the
-    // viewport is the framebuffer, that lands the source texture on the
-    // framebuffer 1:1 whatever its own size is.
+    // The projection in force was set up by whoever bound the current target;
+    // it cannot be swapped out this late (overwriting targetProjection renders
+    // nothing at all). So rather than fighting it, the blit is expressed in its
+    // coordinate space: a box covering the whole target maps to the whole
+    // target, and since the viewport is the framebuffer, that lands the source
+    // texture on the framebuffer 1:1 whatever its own size is.
     const CBox box(0.0, 0.0, projSpace.x, projSpace.y);
 
     // Intermediate stages render their finished state: `progress` belongs to the
@@ -1146,30 +1150,40 @@ static SP<Render::ITexture> runIntermediateStages(CompiledShader* const* stages,
     g_bIntermediatePass         = true;
 
     SP<Render::ITexture> cur = src;
-    for (int i = 0; i < count; ++i) {
-        auto& fb = fbs.fb[i % 2];
+    {
+        // Framebuffer bindings and the viewport go back through Hyprland's own
+        // guard, never a raw glBindFramebuffer. V0.57 caches the bound framebuffer
+        // in CHyprOpenGLImpl, and fb.bind() below updates that cache; a raw restore
+        // put GL back but left the cache naming our stage target. The next guard
+        // Hyprland opened — the blur behind waybar, every frame — saved that stale
+        // name and "restored" it, so the bar drew into our scratch buffer and
+        // vanished from the screen for as long as any shaded surface was visible.
+        Render::GL::CFramebufferBindingGuard fbGuard{g_pHyprRenderer->glBackend()};
+        for (int i = 0; i < count; ++i) {
+            auto& fb = fbs.fb[i % 2];
 
-        fb.bind();
-        Render::GL::g_pHyprOpenGL->setViewport(0, 0, (GLsizei)w, (GLsizei)h);
-        Render::GL::g_pHyprOpenGL->setCapStatus(GL_SCISSOR_TEST, false);
-        // Overwrite rather than blend: the stage output *is* the new texture,
-        // not something composited over what the target happened to hold.
-        Render::GL::g_pHyprOpenGL->blend(false);
+            // Sets the viewport to the target's size too.
+            fb.bind();
+            Render::GL::g_pHyprOpenGL->setCapStatus(GL_SCISSOR_TEST, false);
+            // Overwrite rather than blend: the stage output *is* the new texture,
+            // not something composited over what the target happened to hold.
+            Render::GL::g_pHyprOpenGL->blend(false);
 
-        g_pCurrentCompiledShader = stages[i];
+            g_pCurrentCompiledShader = stages[i];
 
-        const bool isAnimStage   = (i == animIndex);
-        g_pCurrentAnimProgress   = isAnimStage ? savedProgress : -1.0f;
-        g_pCurrentSettle         = isAnimStage ? savedSettle   : -1.0f;
-        g_pCurrentOneShotKind    = isAnimStage ? savedOneShot   : TRANSFORM_NONE;
+            const bool isAnimStage   = (i == animIndex);
+            g_pCurrentAnimProgress   = isAnimStage ? savedProgress : -1.0f;
+            g_pCurrentSettle         = isAnimStage ? savedSettle   : -1.0f;
+            g_pCurrentOneShotKind    = isAnimStage ? savedOneShot   : TRANSFORM_NONE;
 
-        CHyprOpenGLImpl::STextureRenderData data;
-        data.a        = 1.0f;
-        data.damage   = &R.damage;
-        data.allowDim = false;
-        Render::GL::g_pHyprOpenGL->renderTexture(cur, box, data);
+            CHyprOpenGLImpl::STextureRenderData data;
+            data.a        = 1.0f;
+            data.damage   = &R.damage;
+            data.allowDim = false;
+            Render::GL::g_pHyprOpenGL->renderTexture(ctx, cur, box, data);
 
-        cur = fb.getTexture();
+            cur = fb.getTexture();
+        }
     }
 
     g_bIntermediatePass    = false;
@@ -1177,26 +1191,65 @@ static SP<Render::ITexture> runIntermediateStages(CompiledShader* const* stages,
     g_pCurrentSettle       = savedSettle;
     g_pCurrentOneShotKind  = savedOneShot;
 
-    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFBO);
-
-    R.currentFB                   = savedFB;
     R.damage                      = savedDamage;
     R.renderModif                 = savedModif;
     R.clipBox                     = savedClipBox;
     R.primarySurfaceUVTopLeft     = savedUVTL;
     R.primarySurfaceUVBottomRight = savedUVBR;
 
-    Render::GL::g_pHyprOpenGL->setViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
     Render::GL::g_pHyprOpenGL->setCapStatus(GL_SCISSOR_TEST, savedScissor);
     Render::GL::g_pHyprOpenGL->blend(savedBlend);
 
     return cur;
 }
 
-// --- V0.56 HOOK: CGLElementRenderer::draw(CTexPassElement, CRegion) ---
-typedef void (*TGLDrawTex)(void* thisptr, Hyprutils::Memory::CWeakPointer<CTexPassElement> element, const CRegion& damage);
+// --- V0.57 HOOK: CGLElementRenderer::draw(CRenderContext, CTexPassElement, CRegion) ---
+typedef void (*TGLDrawTex)(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CTexPassElement> element, const CRegion& damage);
 
-void hkGLDrawTex(void* thisptr, Hyprutils::Memory::CWeakPointer<CTexPassElement> element, const CRegion& damage) {
+void hkGLDrawTex(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CTexPassElement> element, const CRegion& damage) {
+    // Every per-draw global is restored on exit rather than cleared. The context
+    // can never outlive the draw that owns it — it is a reference, not ours to
+    // keep — and if a textured draw ever runs inside another (V0.57's
+    // transformer and matte paths issue pass elements of their own), the outer
+    // draw gets its shader, window and uniforms back instead of returning to
+    // useShader with them wiped. At the top level the saved values are the
+    // initial ones, so the clears further down still describe the idle state.
+    struct SDrawGlobals {
+        Render::CRenderContext* ctx;
+        PHLWINDOWREF            window;
+        PHLLSREF                layer;
+        CompiledShader*         shader;
+        float                   progress, seed, settle;
+        uint8_t                 oneShot;
+        const MotionRecord*     motion;
+        Vector2D                boxSize, elemSize;
+        CBox                    windowRect;
+        float                   round, roundPower;
+        FadeoutAnim*            fadeout;
+    };
+    const SDrawGlobals saved{g_pCurrentRenderCtx, g_pCurrentRenderWindow, g_pCurrentRenderLayer, g_pCurrentCompiledShader,
+                             g_pCurrentAnimProgress, g_pCurrentAnimSeed, g_pCurrentSettle, g_pCurrentOneShotKind, g_pCurrentMotion,
+                             g_pCurrentBoxSize, g_pCurrentElemSize, g_pCurrentWindowRect, g_pCurrentRound, g_pCurrentRoundPower,
+                             g_pCurrentFadeoutAnim};
+    g_pCurrentRenderCtx = &ctx;
+    Hyprutils::Utils::CScopeGuard ctxGuard([&saved] {
+        g_pCurrentRenderCtx      = saved.ctx;
+        g_pCurrentRenderWindow   = saved.window;
+        g_pCurrentRenderLayer    = saved.layer;
+        g_pCurrentCompiledShader = saved.shader;
+        g_pCurrentAnimProgress   = saved.progress;
+        g_pCurrentAnimSeed       = saved.seed;
+        g_pCurrentSettle         = saved.settle;
+        g_pCurrentOneShotKind    = saved.oneShot;
+        g_pCurrentMotion         = saved.motion;
+        g_pCurrentBoxSize        = saved.boxSize;
+        g_pCurrentElemSize       = saved.elemSize;
+        g_pCurrentWindowRect     = saved.windowRect;
+        g_pCurrentRound          = saved.round;
+        g_pCurrentRoundPower     = saved.roundPower;
+        g_pCurrentFadeoutAnim    = saved.fadeout;
+    });
+
     // V0.56: CRenderPass owns its elements as UP<IPassElement>, so this WP is a
     // weak-over-unique. CWeakPointer::lock() hard-asserts on that case
     // (WeakPtr.hpp:181 -> std::terminate) and takes the whole compositor down on
@@ -1231,7 +1284,7 @@ void hkGLDrawTex(void* thisptr, Hyprutils::Memory::CWeakPointer<CTexPassElement>
                 if (!pWindow) {
                     const auto type = view->type();
                     if (type == Desktop::View::VIEW_TYPE_SUBSURFACE || type == Desktop::View::VIEW_TYPE_POPUP)
-                        pWindow = g_pHyprRenderer->m_renderData.currentWindow.lock();
+                        pWindow = ctx.m_data.currentWindow.lock();
 
                     // The renderer only publishes currentWindow while it is
                     // walking a window's own tree. A popup snapshotted for its
@@ -1276,7 +1329,7 @@ void hkGLDrawTex(void* thisptr, Hyprutils::Memory::CWeakPointer<CTexPassElement>
         g_pCurrentMotion         = nullptr;
         g_pCurrentElemSize       = Vector2D(0, 0);
         g_pCurrentWindowRect     = CBox{0.0, 0.0, 1.0, 1.0};
-        ((TGLDrawTex)g_pGLDrawTexHook->m_original)(thisptr, element, damage);
+        ((TGLDrawTex)g_pGLDrawTexHook->m_original)(thisptr, ctx, element, damage);
         return;
     }
 
@@ -1424,18 +1477,18 @@ void hkGLDrawTex(void* thisptr, Hyprutils::Memory::CWeakPointer<CTexPassElement>
             // The animation is the top stage when there is one; tell the chain
             // so it keeps its progress instead of rendering its finished state.
             const int animIdx = topIsAnim ? nStages - 1 : -1;
-            if (auto composed = runIntermediateStages(stages, offscreen, elem->m_data.tex, animIdx)) {
+            if (auto composed = runIntermediateStages(ctx, stages, offscreen, elem->m_data.tex, animIdx)) {
                 originalTex      = elem->m_data.tex;
                 elem->m_data.tex = composed;
                 nativeFinal      = wantsNativeFinal;
             }
-            // If the chain could not run — a rotated monitor or a rotated
-            // source buffer, which runIntermediateStages declines rather than
-            // getting subtly wrong — we fall back to binding the top stage as
-            // the on-screen draw. That path is why the wrapper still re-applies
-            // alpha, rounding and dim: they are dead code on the native path,
-            // and the only thing standing between a vertical-monitor user and
-            // square corners on the fallback one.
+            // If the chain could not run — a rotated source buffer, or a
+            // projection that rotates, which runIntermediateStages declines
+            // rather than getting subtly wrong — we fall back to binding the top
+            // stage as the on-screen draw. That path is why the wrapper still
+            // re-applies alpha, rounding and dim: they are dead code on the
+            // native path, and the only thing standing between those surfaces
+            // and square corners on the fallback one.
         }
     }
 
@@ -1500,8 +1553,9 @@ void hkGLDrawTex(void* thisptr, Hyprutils::Memory::CWeakPointer<CTexPassElement>
     // This is what made the bug monitor-transform-specific. On the native path
     // Hyprland's own program applies that alpha, so a close animation truncated
     // by a frozen frame was already invisible and nobody saw it. On a rotated
-    // monitor runIntermediateStages declines, our shader is the on-screen draw,
-    // and plugin_alpha resolves to 1.0 because a fadeout has no window to ask for
+    // monitor V0.56's runIntermediateStages declined, our shader was the
+    // on-screen draw (it still is wherever the chain declines), and
+    // plugin_alpha resolved to 1.0 because a fadeout has no window to ask for
     // alphaTotal() — so the same frozen frame stayed fully opaque and read as
     // "the animation stopped two thirds through and left the window behind".
     //
@@ -1523,7 +1577,7 @@ void hkGLDrawTex(void* thisptr, Hyprutils::Memory::CWeakPointer<CTexPassElement>
     const float origElemA = elem ? elem->m_data.a : 1.0f;
     if (ownFade) elem->m_data.a = 1.0f;
 
-    ((TGLDrawTex)g_pGLDrawTexHook->m_original)(thisptr, element, damage);
+    ((TGLDrawTex)g_pGLDrawTexHook->m_original)(thisptr, ctx, element, damage);
 
     // The element belongs to the pass, not to us — put its texture back before
     // anything else in the frame looks at it.
@@ -1572,13 +1626,17 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             // property of putting the finished result on screen, so it is
             // applied once by the top stage — folding it into every layer would
             // compound it (0.5 opacity over three stages would land at 0.125).
-            const float currentAlpha = g_bIntermediatePass ? 1.0f : (contextWindow ? contextWindow->alphaTotal() : 1.0f);
+            const float currentAlpha = g_bIntermediatePass ? 1.0f : (contextWindow ? contextWindow->presentation().alphaTotal() : 1.0f);
             glUniform1f(activeEntry->alphaLoc, currentAlpha);
         }
         if (activeEntry->resolutionLoc >= 0) {
+            // m_transformedSize, not m_pixelSize: V0.57 composes the scene in the
+            // monitor's rotated orientation and only turns it to the panel at
+            // output, so this is the space gl_FragCoord runs in on screen. The
+            // two are identical at transform 0.
             Vector2D res(0, 0);
-            if (auto mon = g_pHyprRenderer->m_renderData.pMonitor.lock())
-                res = mon->m_pixelSize;
+            if (auto mon = g_pCurrentRenderCtx ? g_pCurrentRenderCtx->m_data.pMonitor.lock() : nullptr)
+                res = mon->m_transformedSize;
             glUniform2f(activeEntry->resolutionLoc, (float)res.x, (float)res.y);
         }
         if (activeEntry->surfaceSizeLoc >= 0) {
@@ -1599,11 +1657,10 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             // No scale conversion here, deliberately. 68c1f46 multiplied the
             // window branch by m_scale to put everything in device pixels, on the
             // premise that surface_size is "the size of what v_texcoord spans".
-            // That premise is false twice over. The axis order was wrong for a
-            // rotated snapshot (see resolveCloseAnim), and v_texcoord spans the
-            // client's BUFFER, whose scale need not match the monitor's: an
-            // XWayland or non-HiDPI app on a scale-2 monitor submits an 800x600
-            // buffer for an 800x600 logical window, so the conversion reported
+            // That premise is false: v_texcoord spans the client's BUFFER,
+            // whose scale need not match the monitor's: an XWayland or
+            // non-HiDPI app on a scale-2 monitor submits an 800x600 buffer for
+            // an 800x600 logical window, so the conversion reported
             // 1600x1200 for 800x600 texels and halved every displacement written
             // against the documented contract.
             //
@@ -1622,7 +1679,7 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             glUniform1f(activeEntry->isActiveLoc, v);
         }
         if (activeEntry->isFloatingLoc >= 0) {
-            const float v = (contextWindow && contextWindow->m_isFloating) ? 1.0f : 0.0f;
+            const float v = (contextWindow && contextWindow->isFloating()) ? 1.0f : 0.0f;
             glUniform1f(activeEntry->isFloatingLoc, v);
         }
         if (activeEntry->isFullscreenLoc >= 0) {
@@ -1648,8 +1705,8 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             // fully opaque: the dim belongs to the finished result reaching the
             // screen, and folding it into every layer would compound it.
             float tint = 1.0f;
-            if (!g_bIntermediatePass && contextWindow && contextWindow->m_dimPercent)
-                tint = 1.0f - contextWindow->m_dimPercent->value();
+            if (!g_bIntermediatePass && contextWindow)
+                tint = 1.0f - contextWindow->presentation().dimPercent();
             glUniform1f(activeEntry->dimLoc, std::clamp(tint, 0.0f, 1.0f));
         }
         // --- TRANSFORM UNIFORMS ---
@@ -1903,7 +1960,7 @@ void capturePreCloseGoals(const void* owner, Desktop::View::CWindow* skip) {
     // changes every frame, so only the goal can say whether *this* close is what
     // redirected it.
     for (const auto& w : state->windows()) {
-        if (!w || !w->m_isMapped || w.get() == skip) continue;
+        if (!w || !w->mapped() || w.get() == skip) continue;
         g_preCloseSnapshot.goals[w.get()] = PreCloseGoal{
             .pos  = w->position(Desktop::View::IGeometric::GEOMETRIC_GOAL),
             .size = w->size(Desktop::View::IGeometric::GEOMETRIC_GOAL),
@@ -2113,7 +2170,7 @@ bool retimeMovesForClose(const void* owner, float durationSec, Desktop::View::CW
         // are on windowsOut. `skip` covers the window whose own close this is,
         // which is still mapped when the snapshot is taken. A layer close has
         // neither, and passes nullptr.
-        if (!w || !w->m_isMapped || w.get() == skip) continue;
+        if (!w || !w->mapped() || w.get() == skip) continue;
 
         auto snap = g_preCloseSnapshot.goals.find(w.get());
         if (snap == g_preCloseSnapshot.goals.end()) continue; // mapped after the snapshot
@@ -2158,20 +2215,24 @@ bool retimeMovesForClose(const void* owner, float durationSec, Desktop::View::CW
     return retimedAny;
 }
 
-// --- V0.56 HOOK: Desktop::CWindowFadeout::create ---
+// --- V0.57 HOOK: Desktop::CWindowFadeout::create ---
 // The one place where a fadeout and the window it came from are both in scope.
 // We tag the fadeout with that window's close shader; everything afterwards keys
 // off the fadeout, because the window is already gone.
-typedef Hyprutils::Memory::CSharedPointer<Desktop::CWindowFadeout> (*TFadeoutCreate)(PHLWINDOW, Hyprutils::Memory::CSharedPointer<Render::IFramebuffer>, float);
+// V0.57 added `workspaceSnapshot` (window pixels for the workspace scene
+// modes). It has a default argument, but defaults are a call-site convenience —
+// the symbol always takes four, so the hook must too, and pass it on untouched.
+typedef Hyprutils::Memory::CSharedPointer<Desktop::CWindowFadeout> (*TFadeoutCreate)(PHLWINDOW, Hyprutils::Memory::CSharedPointer<Render::IFramebuffer>, float,
+                                                                                     Hyprutils::Memory::CSharedPointer<Render::IFramebuffer>);
 
 Hyprutils::Memory::CSharedPointer<Desktop::CWindowFadeout>
-hkFadeoutCreate(PHLWINDOW window, Hyprutils::Memory::CSharedPointer<Render::IFramebuffer> snapshot, float sourceAlpha) {
-    // A null-buffer commit has already cleared the surface by this point;
-    // prefer the full snapshot captured just before that commit was applied.
+hkFadeoutCreate(PHLWINDOW window, Hyprutils::Memory::CSharedPointer<Render::IFramebuffer> snapshot, float sourceAlpha,
+                Hyprutils::Memory::CSharedPointer<Render::IFramebuffer> workspaceSnapshot) {
+    // Preserve client pixels captured before the null-buffer commit.
     if (window) {
         if (auto early = takeEarlySnapshot(window.get())) snapshot = std::move(early);
     }
-    auto result = ((TFadeoutCreate)g_pFadeoutCreateHook->m_original)(window, snapshot, sourceAlpha);
+    auto result = ((TFadeoutCreate)g_pFadeoutCreateHook->m_original)(window, snapshot, sourceAlpha, workspaceSnapshot);
 
     pruneFadeoutAnims();
 
@@ -2218,7 +2279,7 @@ hkFadeoutCreate(PHLWINDOW window, Hyprutils::Memory::CSharedPointer<Render::IFra
     }
 
     tagFadeout(result.get(), it->second.closeAnim, it->second.closeAnimDuration,
-               window->m_workspace ? window->m_workspace->m_id : INT64_MIN, srcPos, srcSize);
+               window->m_workspace ? static_cast<int64_t>(std::hash<std::string>{}(window->m_workspace->addressableName())) : INT64_MIN, srcPos, srcSize);
 
     return result;
 }

@@ -26,8 +26,8 @@ compare.
 
 ## Compatibility
 
-Pinned to **Hyprland 0.56.2**, commit
-`efb50993780079460b0cbed1363e2166a2de1d9f`, with Lua configuration. The loader
+Pinned to **Hyprland 0.57.2**, commit
+`11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`, with Lua configuration. The loader
 checks the running compositor, installed headers and plugin checksum. It refuses
 to load against a different compositor revision; disable remains available after
 an upgrade.
